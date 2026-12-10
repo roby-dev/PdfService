@@ -155,3 +155,41 @@ def test_to_markdown_still_converts_csv(client):
     body = response.get_json()
     assert body['filename'] == 'people.csv'
     assert 'Ana' in body['markdown']
+
+
+def test_to_markdown_converts_doc_via_helper_and_preserves_filename(client, monkeypatch):
+    captured = {}
+
+    def fake_convert(doc_path, out_dir):
+        captured['doc_path'] = doc_path
+        converted = Path(out_dir) / 'converted.csv'
+        converted.write_text('col1,col2\nHola,Doc\n', encoding='utf-8')
+        return str(converted)
+
+    monkeypatch.setattr(app_module, 'convert_doc_to_docx', fake_convert)
+
+    response = client.post('/api/to-markdown', data={
+        'file': (io.BytesIO(b'fake-doc-bytes'), 'INFORME.DOC'),
+    })
+
+    assert response.status_code == 200
+    assert captured['doc_path'].endswith('.doc')
+    body = response.get_json()
+    assert body['filename'] == 'INFORME.DOC'
+    assert 'Hola' in body['markdown']
+
+
+def test_to_markdown_returns_400_when_doc_conversion_fails(client, monkeypatch):
+    def fail_convert(_doc_path, _out_dir):
+        raise app_module.InvalidDocumentError('El archivo .doc no es válido o no se pudo convertir')
+
+    monkeypatch.setattr(app_module, 'convert_doc_to_docx', fail_convert)
+
+    response = client.post('/api/to-markdown', data={
+        'file': (io.BytesIO(b'corrupt-doc'), 'roto.doc'),
+    })
+
+    assert response.status_code == 400
+    assert response.get_json() == {
+        'error': 'El archivo .doc no es válido o no se pudo convertir'
+    }

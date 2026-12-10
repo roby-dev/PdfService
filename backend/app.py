@@ -2,10 +2,14 @@ from flask import Flask, request, send_file, jsonify
 import pikepdf
 import io
 import json
+import os
+import subprocess
+import tempfile
 import threading
 import time
 from collections import defaultdict
 from functools import wraps
+from pathlib import Path
 
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -52,9 +56,46 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024
 
 
+class InvalidDocumentError(Exception):
+    pass
+
+
+def convert_doc_to_docx(doc_path, out_dir):
+    profile_dir = Path(out_dir) / 'lo-profile'
+    profile_dir.mkdir(exist_ok=True)
+
+    result = subprocess.run(
+        [
+            'soffice',
+            '--headless',
+            '--nologo',
+            '--nodefault',
+            '--nofirststartwizard',
+            f'-env:UserInstallation={profile_dir.as_uri()}',
+            '--convert-to',
+            'docx',
+            '--outdir',
+            out_dir,
+            doc_path,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    output_path = Path(out_dir) / f'{Path(doc_path).stem}.docx'
+    if result.returncode != 0 or not output_path.is_file():
+        raise InvalidDocumentError('El archivo .doc no es válido o no se pudo convertir')
+
+    return str(output_path)
+
+
 def processing_error(error):
     if isinstance(error, (pikepdf.PdfError, pikepdf.PasswordError)):
         return jsonify({"error": "El archivo PDF no es válido, está dañado o protegido con contraseña"}), 400
+    if isinstance(error, InvalidDocumentError):
+        return jsonify({"error": str(error)}), 400
 
     app.logger.exception("Failed to process request")
     return jsonify({"error": "No se pudo procesar el archivo"}), 500
@@ -233,21 +274,19 @@ def to_markdown():
 
     try:
         from markitdown import MarkItDown
-        import tempfile
-        import os
 
         original_name = file.filename or 'document'
         _, ext = os.path.splitext(original_name)
+        ext_lower = ext.lower()
 
-        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-            file.save(tmp)
-            tmp_path = tmp.name
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            input_path = os.path.join(tmp_dir, f'input{ext_lower}')
+            file.save(input_path)
 
-        try:
+            target_path = convert_doc_to_docx(input_path, tmp_dir) if ext_lower == '.doc' else input_path
+
             md = MarkItDown()
-            result = md.convert(tmp_path)
-        finally:
-            os.unlink(tmp_path)
+            result = md.convert(target_path)
 
         return jsonify({"markdown": result.text_content, "filename": original_name}), 200
 

@@ -132,7 +132,7 @@ import { PdfApiService } from '../../core/pdf-api.service';
   `,
 })
 export class ToMarkdownPage {
-  protected readonly acceptedExtensions = '.pdf,.docx,.pptx,.xlsx,.xls,.html,.htm,.csv,.json,.xml,.zip';
+  protected readonly acceptedExtensions = '.pdf,.doc,.docx,.pptx,.xlsx,.xls,.html,.htm,.csv,.json,.xml,.zip';
   private readonly api = inject(PdfApiService);
 
   protected readonly selectedFile = signal<File | null>(null);
@@ -145,7 +145,7 @@ export class ToMarkdownPage {
   protected readonly renderedHtml = signal('');
 
   private readonly allowedExtensions = new Set([
-    '.pdf', '.docx', '.pptx', '.xlsx', '.xls',
+    '.pdf', '.doc', '.docx', '.pptx', '.xlsx', '.xls',
     '.html', '.htm', '.csv', '.json', '.xml', '.zip',
   ]);
 
@@ -154,7 +154,7 @@ export class ToMarkdownPage {
     if (!file) return;
     const ext = '.' + file.name.split('.').pop()?.toLowerCase();
     if (!this.allowedExtensions.has(ext)) {
-      alert('Formato no soportado. Formatos aceptados: PDF, DOCX, PPTX, XLSX, HTML, CSV, JSON, XML, ZIP, imágenes y audio.');
+      alert('Formato no soportado. Formatos aceptados: PDF, DOC, DOCX, PPTX, XLSX, XLS, HTML, CSV, JSON, XML y ZIP.');
       return;
     }
     this.selectedFile.set(file);
