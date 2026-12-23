@@ -1,10 +1,13 @@
 import io
 import json
 import sys
+import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import pikepdf
 import pytest
+from PIL import Image, ImageChops, ImageStat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -193,3 +196,197 @@ def test_to_markdown_returns_400_when_doc_conversion_fails(client, monkeypatch):
     assert response.get_json() == {
         'error': 'El archivo .doc no es válido o no se pudo convertir'
     }
+
+
+def noisy_image(size, mode='RGB'):
+    small = Image.effect_noise((size[0] // 8, size[1] // 8), 60).convert(mode)
+    return small.resize(size, Image.Resampling.BICUBIC)
+
+
+def make_image_pdf(image, color_key=None):
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page(page_size=(595, 842))
+    xobject = pdf.make_stream(image.tobytes())
+    xobject.Type = pikepdf.Name.XObject
+    xobject.Subtype = pikepdf.Name.Image
+    xobject.Width, xobject.Height = image.size
+    xobject.BitsPerComponent = 8
+    xobject.ColorSpace = pikepdf.Name.DeviceGray if image.mode == 'L' else pikepdf.Name.DeviceRGB
+    if color_key:
+        xobject.Mask = pikepdf.Array(color_key)
+    page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=xobject))
+    page.Contents = pdf.make_stream(b'q 595 0 0 842 0 0 cm /Im0 Do Q')
+    stream = io.BytesIO()
+    pdf.save(stream)
+    pdf.close()
+    return stream.getvalue()
+
+
+def post_optimize_many(client, files):
+    return client.post('/api/optimize', data={
+        'files': [(io.BytesIO(content), filename) for filename, content in files],
+    })
+
+
+def post_optimize(client, content, filename='a.pdf'):
+    return post_optimize_many(client, [(filename, content)])
+
+
+@contextmanager
+def first_image(content):
+    with pikepdf.Pdf.open(io.BytesIO(content)) as pdf:
+        yield pdf.pages[0].Resources.XObject.Im0
+
+
+@pytest.mark.parametrize('mode', ['RGB', 'L'])
+def test_optimize_shrinks_and_downscales_large_images(client, mode):
+    source = noisy_image((3000, 2400), mode)
+    original = make_image_pdf(source)
+
+    response = post_optimize(client, original)
+
+    assert response.status_code == 200
+    assert response.mimetype == 'application/pdf'
+    assert len(response.data) < len(original) / 2
+    assert page_count(response) == 1
+    with first_image(response.data) as image:
+        assert (int(image.Width), int(image.Height)) == (2000, 1600)
+        decoded = pikepdf.PdfImage(image).as_pil_image()
+    assert decoded.size == (2000, 1600)
+    assert decoded.mode == mode
+    difference = ImageChops.difference(decoded, source.resize(decoded.size, Image.Resampling.LANCZOS))
+    assert max(ImageStat.Stat(difference).mean) < 5
+
+
+def test_optimize_keeps_dimensions_of_small_images(client):
+    response = post_optimize(client, make_image_pdf(noisy_image((800, 600))))
+
+    assert response.status_code == 200
+    with first_image(response.data) as image:
+        assert (int(image.Width), int(image.Height)) == (800, 600)
+        assert image.Filter == pikepdf.Name.DCTDecode
+
+
+def test_optimize_never_returns_a_larger_file(client):
+    optimized = post_optimize(client, make_image_pdf(noisy_image((800, 600)))).data
+
+    response = post_optimize(client, optimized)
+
+    assert response.status_code == 200
+    assert response.data == optimized
+
+
+def test_optimize_leaves_color_keyed_images_lossless(client):
+    source = noisy_image((800, 600))
+    response = post_optimize(client, make_image_pdf(source, color_key=[0, 5, 0, 5, 0, 5]))
+
+    assert response.status_code == 200
+    with first_image(response.data) as image:
+        assert image.read_bytes() == source.tobytes()
+
+
+def test_optimize_keeps_transparency_mask(client):
+    mask_source = noisy_image((800, 600), 'L')
+    holder = pikepdf.Pdf.open(io.BytesIO(make_image_pdf(noisy_image((2400, 1800)))))
+    mask = holder.make_stream(mask_source.tobytes())
+    mask.Type = pikepdf.Name.XObject
+    mask.Subtype = pikepdf.Name.Image
+    mask.Width, mask.Height = mask_source.size
+    mask.BitsPerComponent = 8
+    mask.ColorSpace = pikepdf.Name.DeviceGray
+    holder.pages[0].Resources.XObject.Im0.SMask = mask
+    stream = io.BytesIO()
+    holder.save(stream)
+
+    response = post_optimize(client, stream.getvalue())
+
+    assert response.status_code == 200
+    with first_image(response.data) as image:
+        assert image.Filter == pikepdf.Name.DCTDecode
+        assert image.SMask.read_bytes() == mask_source.tobytes()
+
+
+def test_optimize_skips_images_that_cannot_be_decoded(client):
+    pdf = pikepdf.Pdf.open(io.BytesIO(make_image_pdf(noisy_image((800, 600)))))
+    pdf.pages[0].Resources.XObject.Im0.write(b'broken', filter=pikepdf.Name.DCTDecode)
+    stream = io.BytesIO()
+    pdf.save(stream)
+
+    response = post_optimize(client, stream.getvalue())
+
+    assert response.status_code == 200
+    with first_image(response.data) as image:
+        assert image.read_raw_bytes() == b'broken'
+
+
+def test_optimize_requires_a_file(client):
+    response = client.post('/api/optimize')
+
+    assert response.status_code == 400
+    assert response.get_json() == {'error': 'No se enviaron archivos'}
+
+
+def test_optimize_rejects_files_over_the_size_limit(client):
+    response = post_optimize(client, b'x' * (10 * 1024 * 1024 + 1), 'grande.pdf')
+
+    assert response.status_code == 400
+    assert response.get_json() == {'error': 'El archivo grande.pdf supera el límite de 10MB'}
+
+
+def test_optimize_names_the_invalid_pdf(client):
+    response = post_optimize_many(client, [
+        ('bueno.pdf', make_pdf().getvalue()),
+        ('roto.pdf', b'not a pdf'),
+    ])
+
+    assert response.status_code == 400
+    assert response.get_json() == {
+        'error': 'El archivo roto.pdf no es válido, está dañado o protegido con contraseña'
+    }
+
+
+def test_optimize_returns_a_zip_for_several_files(client):
+    photo = make_image_pdf(noisy_image((800, 600)))
+
+    response = post_optimize_many(client, [('foto.pdf', photo), ('texto.pdf', make_pdf(3).getvalue())])
+
+    assert response.status_code == 200
+    assert response.mimetype == 'application/zip'
+    with zipfile.ZipFile(io.BytesIO(response.data)) as archive:
+        assert archive.testzip() is None
+        assert archive.namelist() == ['foto_optimizado.pdf', 'texto_optimizado.pdf']
+        assert len(archive.read('foto_optimizado.pdf')) < len(photo) / 2
+        with pikepdf.Pdf.open(io.BytesIO(archive.read('texto_optimizado.pdf'))) as pdf:
+            assert len(pdf.pages) == 3
+
+
+def test_optimize_keeps_every_file_when_names_repeat(client):
+    files = [('a.pdf', make_pdf(1).getvalue()), ('A.pdf', make_pdf(2).getvalue()), ('a.pdf', make_pdf(3).getvalue())]
+
+    response = post_optimize_many(client, files)
+
+    with zipfile.ZipFile(io.BytesIO(response.data)) as archive:
+        assert archive.namelist() == ['a_optimizado.pdf', 'A_optimizado (2).pdf', 'a_optimizado (3).pdf']
+
+
+def test_optimize_drops_folders_from_zip_names(client):
+    content = make_pdf().getvalue()
+
+    response = post_optimize_many(client, [('../../x.pdf', content), ('carpeta/ñandú.pdf', content)])
+
+    with zipfile.ZipFile(io.BytesIO(response.data)) as archive:
+        assert archive.namelist() == ['x_optimizado.pdf', 'ñandú_optimizado.pdf']
+
+
+def test_build_zip_drops_windows_folders():
+    output = app_module.build_zip([('..\\..\\x.pdf', b'contenido')])
+
+    with zipfile.ZipFile(output) as archive:
+        assert archive.namelist() == ['x_optimizado.pdf']
+
+
+def test_optimize_is_rate_limited(client):
+    for _ in range(15):
+        assert client.post('/api/optimize').status_code == 400
+
+    assert client.post('/api/optimize').status_code == 429

@@ -33,6 +33,12 @@ export class PdfApiService {
     return this.http.post(`${this.base}/reorder-rotate`, form, { responseType: 'blob' });
   }
 
+  optimize(files: File[]): Observable<Blob> {
+    const form = new FormData();
+    for (const file of files) form.append('files', file);
+    return this.http.post(`${this.base}/optimize`, form, { responseType: 'blob' });
+  }
+
   toMarkdown(file: File): Observable<ToMarkdownResponse> {
     const form = new FormData();
     form.append('file', file);

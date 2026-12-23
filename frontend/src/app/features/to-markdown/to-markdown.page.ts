@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { UploadAreaComponent } from '../../shared/upload-area.component';
 import { BottomBarComponent } from '../../shared/bottom-bar.component';
+import { formatSize } from '../../core/format-size.util';
 import { PdfApiService } from '../../core/pdf-api.service';
 
 @Component({
@@ -135,6 +136,7 @@ export class ToMarkdownPage {
   protected readonly acceptedExtensions = '.pdf,.doc,.docx,.pptx,.xlsx,.xls,.html,.htm,.csv,.json,.xml,.zip';
   private readonly api = inject(PdfApiService);
 
+  protected readonly formatSize = formatSize;
   protected readonly selectedFile = signal<File | null>(null);
   protected readonly processing = signal(false);
   protected readonly markdownResult = signal<string | null>(null);
@@ -231,12 +233,6 @@ export class ToMarkdownPage {
     this.copyLabel.set('📋 Copiar');
     this.activeTab.set('raw');
     this.renderedHtml.set('');
-  }
-
-  protected formatSize(bytes: number): string {
-    if (bytes < 1024) return bytes + ' B';
-    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
   }
 
   /**

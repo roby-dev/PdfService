@@ -12,7 +12,7 @@ import { RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
           <img src="assets/logo.png" alt="Logo" class="h-9 w-auto rounded-lg" />
           <h1 class="text-brand text-3xl font-bold m-0">DocTools</h1>
         </div>
-        <nav class="flex justify-center gap-8 mt-2">
+        <nav class="flex flex-wrap justify-center gap-x-8 gap-y-1 mt-2">
           <a
             routerLink="/"
             routerLinkActive="text-brand bg-brand-soft font-semibold"
@@ -34,6 +34,13 @@ import { RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
             class="text-neutral-500 text-sm font-medium px-3 py-1 rounded-full hover:text-brand hover:bg-brand-soft transition"
           >
             Reordenar y Rotar
+          </a>
+          <a
+            routerLink="/optimizar"
+            routerLinkActive="text-brand bg-brand-soft font-semibold"
+            class="text-neutral-500 text-sm font-medium px-3 py-1 rounded-full hover:text-brand hover:bg-brand-soft transition"
+          >
+            Optimizar PDF
           </a>
           <a
             routerLink="/markdown"

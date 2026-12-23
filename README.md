@@ -129,6 +129,7 @@ docker compose down
 PdfService/
 ├── backend/                # Flask API (solo /api/*)
 │   ├── app.py
+│   ├── pdf_optimizer.py
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── frontend/               # Angular 21 + Tailwind 4

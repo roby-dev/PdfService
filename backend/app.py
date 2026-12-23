@@ -7,12 +7,15 @@ import subprocess
 import tempfile
 import threading
 import time
+import zipfile
 from collections import defaultdict
 from functools import wraps
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
+
+from pdf_optimizer import optimize_pdf
 
 # In-memory rate limiter (15 requests per minute per IP for processing).
 # State lives in one process, so gunicorn must run a single worker (see Dockerfile).
@@ -89,6 +92,41 @@ def convert_doc_to_docx(doc_path, out_dir):
         raise InvalidDocumentError('El archivo .doc no es válido o no se pudo convertir')
 
     return str(output_path)
+
+
+def optimize_upload(file):
+    """
+    Optimiza un PDF subido e identifica el archivo cuando no es válido.
+    """
+    try:
+        return optimize_pdf(file.read())
+    except (pikepdf.PdfError, pikepdf.PasswordError) as error:
+        raise InvalidDocumentError(
+            f'El archivo {file.filename} no es válido, está dañado o protegido con contraseña'
+        ) from error
+
+
+def build_zip(documents):
+    """
+    Empaqueta los PDF optimizados en un ZIP con nombres únicos.
+    """
+    output = io.BytesIO()
+    used_names = set()
+
+    with zipfile.ZipFile(output, 'w', zipfile.ZIP_STORED) as archive:
+        for filename, content in documents:
+            stem = PureWindowsPath(filename or 'documento.pdf').stem
+            name = f'{stem}_optimizado.pdf'
+            copy = 2
+            while name.lower() in used_names:
+                name = f'{stem}_optimizado ({copy}).pdf'
+                copy += 1
+
+            used_names.add(name.lower())
+            archive.writestr(name, content)
+
+    output.seek(0)
+    return output
 
 
 def processing_error(error):
@@ -256,6 +294,40 @@ def reorder_rotate():
             as_attachment=True,
             download_name='reordenado.pdf',
             mimetype='application/pdf'
+        )
+
+    except Exception as e:
+        return processing_error(e)
+
+
+@app.route('/api/optimize', methods=['POST'])
+@limit_rate(limit=15, period=60)
+def optimize():
+    if 'files' not in request.files:
+        return jsonify({"error": "No se enviaron archivos"}), 400
+
+    files = request.files.getlist('files')
+
+    for file in files:
+        if is_file_too_large(file):
+            return jsonify({"error": f"El archivo {file.filename} supera el límite de 10MB"}), 400
+
+    try:
+        optimized = [(file.filename, optimize_upload(file)) for file in files]
+
+        if len(optimized) == 1:
+            return send_file(
+                io.BytesIO(optimized[0][1]),
+                as_attachment=True,
+                download_name='optimizado.pdf',
+                mimetype='application/pdf'
+            )
+
+        return send_file(
+            build_zip(optimized),
+            as_attachment=True,
+            download_name='pdfs_optimizados.zip',
+            mimetype='application/zip'
         )
 
     except Exception as e:

@@ -18,6 +18,11 @@ export const routes: Routes = [
     title: 'Reordenar y Rotar',
   },
   {
+    path: 'optimizar',
+    loadComponent: () => import('./features/optimize/optimize.page').then((m) => m.OptimizePage),
+    title: 'Optimizar PDF',
+  },
+  {
     path: 'markdown',
     loadComponent: () => import('./features/to-markdown/to-markdown.page').then((m) => m.ToMarkdownPage),
     title: 'Convertir a Markdown',
