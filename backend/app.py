@@ -15,6 +15,7 @@ from pathlib import Path, PureWindowsPath
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+from errors import InvalidDocumentError
 from pdf_optimizer import optimize_pdf
 
 # In-memory rate limiter (15 requests per minute per IP for processing).
@@ -59,11 +60,13 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024
 
 
-class InvalidDocumentError(Exception):
-    pass
-
-
 def convert_doc_to_docx(doc_path, out_dir):
+    extension = Path(doc_path).suffix
+    invalid_document = InvalidDocumentError(f'El archivo {extension} no es válido o no se pudo convertir')
+
+    if extension == '.odt' and not zipfile.is_zipfile(doc_path):
+        raise invalid_document
+
     profile_dir = Path(out_dir) / 'lo-profile'
     profile_dir.mkdir(exist_ok=True)
 
@@ -89,7 +92,7 @@ def convert_doc_to_docx(doc_path, out_dir):
 
     output_path = Path(out_dir) / f'{Path(doc_path).stem}.docx'
     if result.returncode != 0 or not output_path.is_file():
-        raise InvalidDocumentError('El archivo .doc no es válido o no se pudo convertir')
+        raise invalid_document
 
     return str(output_path)
 
@@ -345,8 +348,6 @@ def to_markdown():
         return jsonify({"error": f"El archivo {file.filename} supera el límite de 10MB"}), 400
 
     try:
-        from markitdown import MarkItDown
-
         original_name = file.filename or 'document'
         _, ext = os.path.splitext(original_name)
         ext_lower = ext.lower()
@@ -355,12 +356,18 @@ def to_markdown():
             input_path = os.path.join(tmp_dir, f'input{ext_lower}')
             file.save(input_path)
 
-            target_path = convert_doc_to_docx(input_path, tmp_dir) if ext_lower == '.doc' else input_path
+            if ext_lower == '.ods':
+                from ods_converter import ods_to_markdown
 
-            md = MarkItDown()
-            result = md.convert(target_path)
+                markdown = ods_to_markdown(input_path)
+            else:
+                from markitdown import MarkItDown
 
-        return jsonify({"markdown": result.text_content, "filename": original_name}), 200
+                needs_docx = ext_lower in ('.doc', '.odt')
+                target_path = convert_doc_to_docx(input_path, tmp_dir) if needs_docx else input_path
+                markdown = MarkItDown().convert(target_path).text_content
+
+        return jsonify({"markdown": markdown, "filename": original_name}), 200
 
     except Exception as e:
         return processing_error(e)

@@ -1,5 +1,7 @@
 import io
 import json
+import shutil
+import subprocess
 import sys
 import zipfile
 from contextlib import contextmanager
@@ -390,3 +392,128 @@ def test_optimize_is_rate_limited(client):
         assert client.post('/api/optimize').status_code == 400
 
     assert client.post('/api/optimize').status_code == 429
+
+
+def make_ods(tables):
+    content = f"""<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+    xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+    xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+    xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:spreadsheet>{tables}</office:spreadsheet></office:body>
+</office:document-content>"""
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('mimetype', 'application/vnd.oasis.opendocument.spreadsheet')
+        archive.writestr('content.xml', content)
+    return stream.getvalue()
+
+
+def post_markdown(client, content, filename):
+    return client.post('/api/to-markdown', data={'file': (io.BytesIO(content), filename)})
+
+
+def text_cell(text, attributes=''):
+    return f'<table:table-cell office:value-type="string" {attributes}><text:p>{text}</text:p></table:table-cell>'
+
+
+def test_to_markdown_converts_every_ods_sheet(client):
+    content = make_ods(f"""
+        <table:table table:name="Ventas">
+          <table:table-row>{text_cell('Producto')}{text_cell('Precio')}{text_cell('Fecha')}</table:table-row>
+          <table:table-row>
+            {text_cell('Ñandú')}
+            <table:table-cell office:value-type="float" office:value="1234.5"><text:p>1.234,50</text:p></table:table-cell>
+            <table:table-cell office:value-type="date" office:date-value="2026-12-23"><text:p>23/12/26</text:p></table:table-cell>
+          </table:table-row>
+        </table:table>
+        <table:table table:name="Notas">
+          <table:table-row>{text_cell('Hola')}</table:table-row>
+        </table:table>""")
+
+    response = post_markdown(client, content, 'LIBRO.ODS')
+
+    assert response.status_code == 200
+    assert response.get_json() == {
+        'filename': 'LIBRO.ODS',
+        'markdown': (
+            '## Ventas\n'
+            '| Producto | Precio | Fecha |\n'
+            '| --- | --- | --- |\n'
+            '| Ñandú | 1234.5 | 2026-12-23 |\n\n'
+            '## Notas\n'
+            '| Hola |\n'
+            '| --- |'
+        ),
+    }
+
+
+def test_to_markdown_ignores_the_empty_area_of_an_ods_sheet(client):
+    content = make_ods(f"""
+        <table:table table:name="Hoja1">
+          <table:table-row>{text_cell('A')}<table:table-cell/>{text_cell('C')}<table:table-cell table:number-columns-repeated="16381"/></table:table-row>
+          <table:table-row>{text_cell('x', 'table:number-columns-repeated="3"')}</table:table-row>
+          <table:table-row table:number-rows-repeated="1048574"><table:table-cell table:number-columns-repeated="16384"/></table:table-row>
+        </table:table>""")
+
+    response = post_markdown(client, content, 'a.ods')
+
+    assert response.get_json()['markdown'] == '## Hoja1\n| A |  | C |\n| --- | --- | --- |\n| x | x | x |'
+
+
+def test_to_markdown_keeps_ods_cell_text_inside_its_cell(client):
+    cell = (
+        '<table:table-cell office:value-type="string">'
+        '<office:annotation><text:p>comentario</text:p></office:annotation>'
+        '<text:p>a|b<text:s text:c="2"/><text:span>c</text:span></text:p><text:p>d</text:p>'
+        '</table:table-cell>'
+    )
+    content = make_ods(f'<table:table table:name="H"><table:table-row>{cell}</table:table-row></table:table>')
+
+    response = post_markdown(client, content, 'a.ods')
+
+    assert response.get_json()['markdown'] == '## H\n| a\\|b  c<br>d |\n| --- |'
+
+
+def test_to_markdown_rejects_ods_that_expands_too_much(client):
+    row = f'<table:table-row table:number-rows-repeated="1000000">{text_cell("x", "table:number-columns-repeated=\'16384\'")}</table:table-row>'
+
+    response = post_markdown(client, make_ods(f'<table:table table:name="H">{row}</table:table>'), 'a.ods')
+
+    assert response.status_code == 400
+    assert response.get_json() == {'error': 'El archivo .ods tiene demasiadas celdas'}
+
+
+@pytest.mark.parametrize('content', [b'not a zip', make_pdf().getvalue(), make_ods('<roto>')])
+def test_to_markdown_rejects_invalid_ods(client, content):
+    response = post_markdown(client, content, 'a.ods')
+
+    assert response.status_code == 400
+    assert response.get_json() == {
+        'error': 'El archivo .ods no es válido, está dañado o protegido con contraseña'
+    }
+
+
+@pytest.mark.skipif(shutil.which('soffice') is None, reason='LibreOffice is not installed')
+def test_to_markdown_converts_odt(client, tmp_path):
+    source = tmp_path / 'informe.html'
+    source.write_text('<meta charset="utf-8"><h1>Título</h1><p>Hola <b>Ñandú</b></p>', encoding='utf-8')
+    subprocess.run(
+        ['soffice', '--headless', f'-env:UserInstallation={(tmp_path / "profile").as_uri()}',
+         '--infilter=HTML (StarWriter)', '--convert-to', 'odt:writer8', '--outdir', str(tmp_path), str(source)],
+        check=True, capture_output=True, timeout=60,
+    )
+
+    response = post_markdown(client, (tmp_path / 'informe.odt').read_bytes(), 'INFORME.ODT')
+
+    assert response.status_code == 200
+    assert response.get_json()['filename'] == 'INFORME.ODT'
+    assert '# Título' in response.get_json()['markdown']
+    assert '**Ñandú**' in response.get_json()['markdown']
+
+
+def test_to_markdown_rejects_invalid_odt(client):
+    response = post_markdown(client, b'not an odt', 'roto.odt')
+
+    assert response.status_code == 400
+    assert response.get_json() == {'error': 'El archivo .odt no es válido o no se pudo convertir'}
